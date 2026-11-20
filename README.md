@@ -7,18 +7,27 @@ The rolling runner coordinates strategy training, calibration/EV thresholding, r
 
 - **Inputs**: features/labels, strategy (`liq-signals`), risk config (`liq-risk`), bars (`liq-data`/`liq-store`), sim config (`liq-sim`).
 - **Processing**:
-  1) Split data (rolling/blocked).
-  2) Fit strategy and generate `SignalOutput`.
-  3) Calibrate scores + select EV threshold (`liq-sim.calibration`).
+  1) Validate every explicit `WalkForwardSplit` train → validate → test fold before any fold runs.
+  2) Fit strategy on train only and predict validation, then test, as `SignalOutput`.
+  3) Fit temperature on the validation prefix (optional) and select the EV threshold on the full validation window (`liq-sim.calibration`), using the supplied validation labels; freeze both before test prediction.
   4) Filter actionable signals with `threshold_cfg.max_signals_per_symbol` (default: `1` to preserve strongest-signal-per-symbol behavior; `null` keeps all above-threshold signals).
   5) Size orders via `liq-risk` policy.
   6) Simulate via `liq-sim` (with funding/slippage/risk caps).
   7) Summarize metrics via `liq-metrics`.
-- **Outputs**: fold thresholds/params, sim diagnostics (funding/slippage/rejections), metrics.
+- **Outputs**: fold thresholds/params, sim diagnostics (funding/slippage/rejections), metrics, and `split_metadata` recording actual bounds, gaps, embargo/label horizon, calibration window and selection provenance.
+
+Split and selection contract (rejected with `ValueError` before any fit, prediction, provider access or simulation):
+
+- `splits` is required; there is no implicit split generation. `rolling_splits` remains a two-way helper and is never expanded into train/validate/test.
+- Windows must be nonempty, in-bounds, contiguous (`step` 1) integer slices with explicit start/stop, in chronological train → validate → test order without overlap. Boundaries are validated, never clamped or shifted.
+- `label_horizon_bars` (required) declares that the label at row `t` matures at row `t + label_horizon_bars` (`0` for labels known at their own row). Both train → validate and validate → test gaps must be at least `max(split.embargo_bars, label_horizon_bars)` rows, so no training or validation label matures at or after the next window starts. Gaps count rows of `features`; for `(timestamp, symbol)` panels convert bars to rows.
+- `calibration_split` (explicit `0` is preserved; range `[0, 1]`): `0` fits no temperature and selects the threshold on raw validation scores; `> 0` fits temperature on that validation prefix and applies it unchanged to validation and test scores. `labels` must align row-for-row with `features` and have no nulls in validation windows; they take precedence over prediction-attached labels and are encoded as `label > 0` for binary calibration and threshold selection.
+- Test labels feed reporting (`oos_auc`) only; only the test window is simulated.
 
 Usage sketch:
 ```python
 import polars as pl
+from liq.datasets import WalkForwardSplit
 from liq.runner.runner import run_rolling
 from liq.risk.config import RiskConfig
 
@@ -34,9 +43,8 @@ results = run_rolling(
     bars_provider=my_bars_provider,
     portfolio_provider=my_portfolio_provider,
     risk_config=RiskConfig(),
-    train_size=2,
-    valid_size=1,
-    step=1,
+    splits=[WalkForwardSplit(train=slice(0, 1), validate=slice(1, 2), test=slice(2, 3))],
+    label_horizon_bars=0,  # labels known at their own row; forward labels need wider gaps
 )
 for fold in results:
     print(fold.threshold, fold.metrics)
@@ -125,9 +133,9 @@ drift_action = orch.evaluate_drift([0.3])
 
 ## Operational Notes (Stage 6 hardening)
 
-- `run_rolling` validates fold geometry (`train_size`, `valid_size`, `step`) and
-  enforces deterministic `FoldResult.slice_id` propagation to downstream fitness
-  caches.
+- `run_rolling` validates explicit fold geometry, embargo and label maturity before any
+  side effect and enforces deterministic `FoldResult.slice_id` propagation to
+  downstream fitness caches.
 - `fold.slice_id` is used directly by the evolution cache key; mismatched split
   generation between runner and evaluator is treated as an integration bug and should
   surface as cache misses or explicit contract violations.

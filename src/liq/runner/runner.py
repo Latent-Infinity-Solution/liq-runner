@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import operator
 import os
 from bisect import bisect_right
 from collections.abc import Iterable, Sequence
@@ -21,7 +22,6 @@ from liq.datasets import WalkForwardSplit
 from liq.metrics import summarize_qa
 from liq.risk.config import MarketState, RiskConfig
 from liq.runner.calibration_adapter import calibrate_signal_output, select_threshold
-from liq.runner.splits import rolling_splits
 from liq.signals import Signal
 from liq.signals.output import SignalOutput
 from liq.sim.calibration import apply_temperature_scale, build_threshold_grid_from_scores
@@ -354,6 +354,53 @@ def _attach_protective_brackets(
     return out
 
 
+def _window_bounds(name: str, window: object, n_rows: int) -> tuple[int, int]:
+    """Return ``(start, stop)`` of a declared nonempty, in-bounds, contiguous slice."""
+    if not isinstance(window, slice):
+        raise TypeError(
+            "walk-forward splits must be resolved to integer slices before run_rolling; "
+            "convert datetime boundaries first"
+        )
+    if window.step not in (None, 1):
+        raise ValueError(f"{name} slice must be contiguous (step 1); got step={window.step}")
+    if window.start is None or window.stop is None:
+        raise ValueError(f"{name} slice requires explicit start and stop")
+    start, stop = operator.index(window.start), operator.index(window.stop)
+    if not 0 <= start < stop <= n_rows:
+        raise ValueError(
+            f"{name} slice [{start}, {stop}) must be nonempty and within [0, {n_rows})"
+        )
+    return start, stop
+
+
+def _checked_gap(
+    upstream: str,
+    upstream_stop: int,
+    downstream: str,
+    downstream_start: int,
+    *,
+    embargo_bars: int,
+    label_horizon_bars: int,
+) -> int:
+    """Rows strictly between two windows; rejects overlap, reversal, embargo or purge breaches."""
+    gap = downstream_start - upstream_stop
+    if gap < 0:
+        raise ValueError(
+            f"{upstream} must end before {downstream} starts (chronological, non-overlapping); "
+            f"got {upstream} stop={upstream_stop}, {downstream} start={downstream_start}"
+        )
+    if gap < embargo_bars:
+        raise ValueError(
+            f"{upstream}->{downstream} gap of {gap} rows is below embargo_bars={embargo_bars}"
+        )
+    if gap < label_horizon_bars:
+        raise ValueError(
+            f"{upstream} labels mature at or after {downstream} start: gap of {gap} rows "
+            f"is below label_horizon_bars={label_horizon_bars}"
+        )
+    return gap
+
+
 def run_rolling(
     features: pl.DataFrame,
     labels: pl.Series,
@@ -363,13 +410,11 @@ def run_rolling(
     bars_provider: BarsProvider,
     portfolio_provider: PortfolioProvider,
     risk_config: RiskConfig,
-    train_size: int,
-    valid_size: int,
-    step: int,
+    splits: Sequence[WalkForwardSplit],
+    label_horizon_bars: int,
     sim_config: SimulatorConfig | None = None,
     threshold_cfg: dict[str, Any] | None = None,
     calibration_split: float | None = None,
-    splits: Sequence[WalkForwardSplit] | None = None,
     bracket_prices: dict[tuple[str, datetime], tuple[Decimal, Decimal]] | None = None,
     sizing_mode: Literal["entry", "continuous"] = "entry",
     sizing_fn: Literal["linear", "rank_normalize"] = "linear",
@@ -377,7 +422,28 @@ def run_rolling(
     rebalance_band_pct: float = 0.10,
     forward_horizon: int | None = None,
 ) -> list[FoldResult]:
-    """Simple rolling loop over features/labels."""
+    """Fit, select and simulate over explicit train -> validate -> test folds.
+
+    Every fold is validated before any fold executes. Windows must be nonempty,
+    in-bounds, contiguous integer slices in chronological order. Gaps are counted
+    in rows of ``features`` (for ``(timestamp, symbol)`` panels convert bars to rows)
+    and both train->validate and validate->test gaps must be at least
+    ``max(split.embargo_bars, label_horizon_bars)``. ``label_horizon_bars`` declares
+    that the label at row ``t`` matures at row ``t + label_horizon_bars`` (0 for
+    labels known at their own row), so the last train/validate label matures
+    strictly before the next window starts. Boundaries are validated, never shifted.
+
+    The strategy is fit on train only. Temperature (``calibration_split`` > 0, fitted on
+    that validation prefix) and the EV threshold (full validation window) use the
+    supplied validation ``labels > 0`` as binary targets; with ``calibration_split`` 0
+    no temperature is fitted. Temperature, threshold and grid are frozen before test
+    prediction; test labels are used for reporting only and only the test window is simulated.
+    """
+    if splits is None:
+        raise ValueError("run_rolling requires explicit WalkForwardSplit train/validate/test folds")
+    label_horizon_bars = operator.index(label_horizon_bars)
+    if label_horizon_bars < 0:
+        raise ValueError("label_horizon_bars must be >= 0")
     threshold_cfg = threshold_cfg or {}
     fixed_threshold = threshold_cfg.get("fixed_threshold")
     top_signals = threshold_cfg.get("top_signals")
@@ -424,14 +490,14 @@ def run_rolling(
         raise ValueError("threshold_cfg.max_hold_bars must be >= min_hold_bars")
     ev_cost_bps = threshold_cfg.get("ev_cost_bps")
     target_ev = -(ev_cost_bps / 10000) if ev_cost_bps else None
-    calib_frac = calibration_split or threshold_cfg.get("calibration_split") or 0.0
-
-    def _slice_bounds(window: slice) -> tuple[int, int]:
-        start = 0 if window.start is None else int(window.start)
-        stop = len(features) if window.stop is None else int(window.stop)
-        start = max(0, min(start, len(features)))
-        stop = max(start, min(stop, len(features)))
-        return start, stop - start
+    calib_raw = (
+        calibration_split
+        if calibration_split is not None
+        else threshold_cfg.get("calibration_split")
+    )
+    calib_frac = 0.0 if calib_raw is None else float(calib_raw)
+    if not 0.0 <= calib_frac <= 1.0:
+        raise ValueError("calibration_split must be within [0, 1]")
 
     def _serialize_slice(window: slice) -> dict[str, int | None]:
         return {
@@ -488,73 +554,101 @@ def run_rolling(
             f"|test={test_bounds['start']}-{test_bounds['stop']}"
         )
 
-    if splits is not None:
-        fold_specs = []
-        for split in splits:
-            if not isinstance(split, WalkForwardSplit):
-                raise TypeError("splits must contain WalkForwardSplit instances")
-            if (
-                not isinstance(split.train, slice)
-                or not isinstance(split.validate, slice)
-                or not isinstance(split.test, slice)
-            ):
-                raise TypeError(
-                    "walk-forward splits must be resolved to integer slices before run_rolling; convert datetime boundaries first"
-                )
-            if split.lockbox is not None and not isinstance(split.lockbox, slice):
-                raise TypeError(
-                    "walk-forward lockbox must be resolved to an integer slice before run_rolling; convert datetime boundaries first"
-                )
-            fold_split_id = _fallback_slice_id(
-                split.slice_id, split.train, split.validate, split.test
+    n_rows = len(features)
+    if len(labels) != n_rows:
+        raise ValueError("labels must align row-for-row with features")
+    fold_specs = []
+    for split in splits:
+        if not isinstance(split, WalkForwardSplit):
+            raise TypeError("splits must contain WalkForwardSplit instances")
+        if split.lockbox is not None and not isinstance(split.lockbox, slice):
+            raise TypeError(
+                "walk-forward lockbox must be resolved to an integer slice before run_rolling; convert datetime boundaries first"
             )
-            fold_specs.append(
-                (
-                    split.train,
-                    split.validate,
-                    split.test,
-                    fold_split_id,
-                    {
-                        "split_type": "WalkForwardSplit",
-                        "slice_id": fold_split_id,
-                        "train": _serialize_slice(split.train),
-                        "validate": _serialize_slice(split.validate),
-                        "test": _serialize_slice(split.test),
-                        "lockbox": _serialize_slice(split.lockbox)
-                        if split.lockbox is not None
-                        else None,
-                        "embargo_bars": split.embargo_bars,
-                    },
-                )
+        train_bounds = _window_bounds("train", split.train, n_rows)
+        validate_bounds = _window_bounds("validate", split.validate, n_rows)
+        test_bounds = _window_bounds("test", split.test, n_rows)
+        gaps = {
+            "train_validate": _checked_gap(
+                "train",
+                train_bounds[1],
+                "validate",
+                validate_bounds[0],
+                embargo_bars=split.embargo_bars,
+                label_horizon_bars=label_horizon_bars,
+            ),
+            "validate_test": _checked_gap(
+                "validate",
+                validate_bounds[1],
+                "test",
+                test_bounds[0],
+                embargo_bars=split.embargo_bars,
+                label_horizon_bars=label_horizon_bars,
+            ),
+        }
+        validate_length = validate_bounds[1] - validate_bounds[0]
+        if labels.slice(validate_bounds[0], validate_length).null_count():
+            raise ValueError("validation labels must be present for every validation row")
+        calib_size = max(1, int(validate_length * calib_frac)) if calib_frac > 0 else 0
+        fold_split_id = _fallback_slice_id(split.slice_id, split.train, split.validate, split.test)
+        fold_specs.append(
+            (
+                train_bounds,
+                validate_bounds,
+                test_bounds,
+                calib_size,
+                fold_split_id,
+                {
+                    "split_type": "WalkForwardSplit",
+                    "slice_id": fold_split_id,
+                    "train": _serialize_slice(split.train),
+                    "validate": _serialize_slice(split.validate),
+                    "test": _serialize_slice(split.test),
+                    "lockbox": _serialize_slice(split.lockbox)
+                    if split.lockbox is not None
+                    else None,
+                    "embargo_bars": split.embargo_bars,
+                    "label_horizon_bars": label_horizon_bars,
+                    "gaps": gaps,
+                    "calibration_split": calib_frac,
+                    "calibration": {
+                        "start": validate_bounds[0],
+                        "stop": validate_bounds[0] + calib_size,
+                    }
+                    if calib_size
+                    else None,
+                },
             )
-    else:
-        fold_specs = [
-            (legacy_split.train, legacy_split.valid, legacy_split.valid, None, None)
-            for legacy_split in rolling_splits(
-                n=len(features), train_size=train_size, valid_size=valid_size, step=step
-            )
-        ]
+        )
+    if not fold_specs:
+        raise ValueError("splits must contain at least one fold")
 
     results: list[FoldResult] = []
-    for train_window, validate_window, test_window, split_id, split_metadata in fold_specs:
+    for (
+        (train_offset, train_stop),
+        (validate_offset, validate_stop),
+        (test_offset, test_stop),
+        calib_size,
+        split_id,
+        split_metadata,
+    ) in fold_specs:
+        train_window = slice(train_offset, train_stop)
+        test_window = slice(test_offset, test_stop)
         logger.info(
             "rolling_split",
             extra={
-                "train": (train_window.start, train_window.stop),
-                "validate": (validate_window.start, validate_window.stop),
-                "test": (test_window.start, test_window.stop),
+                "train": (train_offset, train_stop),
+                "validate": (validate_offset, validate_stop),
+                "test": (test_offset, test_stop),
                 "slice_id": split_id,
             },
         )
-        train_offset, train_length = _slice_bounds(train_window)
-        validate_offset, validate_length = _slice_bounds(validate_window)
-        test_offset, test_length = _slice_bounds(test_window)
-        train_df = features.slice(train_offset, train_length)
-        validate_df = features.slice(validate_offset, validate_length)
-        test_df = features.slice(test_offset, test_length)
-        train_labels = labels.slice(train_offset, train_length)
-        validate_labels = labels.slice(validate_offset, validate_length)
-        test_labels = labels.slice(test_offset, test_length)
+        train_df = features.slice(train_offset, train_stop - train_offset)
+        validate_df = features.slice(validate_offset, validate_stop - validate_offset)
+        test_df = features.slice(test_offset, test_stop - test_offset)
+        train_labels = labels.slice(train_offset, train_stop - train_offset)
+        validate_labels = labels.slice(validate_offset, validate_stop - validate_offset)
+        test_labels = labels.slice(test_offset, test_stop - test_offset)
 
         def _vc(series: pl.Series) -> dict:
             vc = series.value_counts().to_dict(as_series=False)
@@ -575,67 +669,62 @@ def run_rolling(
         )
 
         strategy.fit(train_df, train_labels)
-        calib_size = int(len(validate_df) * calib_frac) if calib_frac > 0 else 0
-        if calib_frac > 0 and calib_size == 0 and len(validate_df) > 0:
-            calib_size = 1
-
-        if calib_size > 0 and len(validate_df) > 0:
-            calib_df = validate_df.slice(0, calib_size)
-            calib_labels = validate_labels.slice(0, calib_size)
-            sim_df = test_df
-            signal_output_calib = strategy.predict(calib_df)
-            calibration_raw_score_summary = _score_summary(signal_output_calib.scores)
-            calib = calibrate_signal_output(signal_output_calib)
-            calibration_calibrated_score_summary = _score_summary(calib.scores)
-            calib_labels_used = (
-                signal_output_calib.labels
-                if signal_output_calib.labels is not None
-                else calib_labels
+        # Selection sees validation predictions and the supplied validation outcomes
+        # only; prediction-attached labels are ignored.
+        validate_scores = strategy.predict(validate_df).scores
+        # Match the models' long-versus-not-long target encoding.
+        validate_outcomes = (validate_labels > 0).cast(pl.Int8)
+        temperature: float | None = None
+        calibration_params: dict = {}
+        validate_decision_scores = validate_scores
+        if calib_size:
+            calib = calibrate_signal_output(
+                SignalOutput(
+                    scores=validate_scores.slice(0, calib_size),
+                    labels=validate_outcomes.slice(0, calib_size),
+                )
             )
-            diag = select_threshold(
-                SignalOutput(scores=calib.scores, labels=calib_labels_used),
-                min_precision=threshold_cfg.get("precision_min"),
-                min_recall=threshold_cfg.get("recall_min"),
-                min_trades=threshold_cfg.get("min_trades_per_window"),
-                target_ev=target_ev,
-                grid=_threshold_grid_for_scores(calib.scores),
-            )
-            signal_output = strategy.predict(sim_df)
-            # Raw model scores drive ranking/selection; calibrated scores are
-            # reserved for the EV-threshold GO/NO-GO decision. Capture raw
-            # before the calibrated overwrite — temperature scaling can
-            # saturate and destroy the raw AUC ordering.
-            ranking_scores = signal_output.scores
-            test_raw_score_summary = _score_summary(signal_output.scores)
-            temp = calib.params.get("temperature", 1.0) if hasattr(calib, "params") else 1.0
-            calibrated_scores = apply_temperature_scale(signal_output.scores, temp)
-            test_calibrated_score_summary = _score_summary(calibrated_scores)
-            signal_output = SignalOutput(scores=calibrated_scores, labels=signal_output.labels)
-            bar_slice = test_window
+            calibration_params = dict(calib.params)
+            temperature = float(calibration_params["temperature"])
+            validate_decision_scores = apply_temperature_scale(validate_scores, temperature)
+        grid = _threshold_grid_for_scores(validate_decision_scores)
+        frozen_grid = None if grid is None else [float(value) for value in grid]
+        diag = select_threshold(
+            SignalOutput(scores=validate_decision_scores, labels=validate_outcomes),
+            min_precision=threshold_cfg.get("precision_min"),
+            min_recall=threshold_cfg.get("recall_min"),
+            min_trades=threshold_cfg.get("min_trades_per_window"),
+            target_ev=target_ev,
+            grid=frozen_grid,
+        )
+        if fixed_threshold is not None:
+            threshold, threshold_source = fixed_threshold, "fixed_threshold"
+        elif diag.threshold is not None:
+            threshold, threshold_source = diag.threshold, "validation_ev_search"
         else:
-            signal_source = test_df if len(test_df) > 0 else validate_df
-            signal_output = strategy.predict(signal_source)
-            ranking_scores = signal_output.scores
-            calibration_raw_score_summary = _score_summary(signal_output.scores)
-            test_raw_score_summary = _score_summary(signal_output.scores)
-            calib = calibrate_signal_output(signal_output)
-            calibration_calibrated_score_summary = _score_summary(calib.scores)
-            test_calibrated_score_summary = _score_summary(calib.scores)
-            valid_labels_used = (
-                signal_output.labels if signal_output.labels is not None else validate_labels
-            )
-            diag = select_threshold(
-                SignalOutput(scores=calib.scores, labels=valid_labels_used),
-                min_precision=threshold_cfg.get("precision_min"),
-                min_recall=threshold_cfg.get("recall_min"),
-                min_trades=threshold_cfg.get("min_trades_per_window"),
-                target_ev=target_ev,
-                grid=_threshold_grid_for_scores(calib.scores),
-            )
-            bar_slice = test_window
+            threshold, threshold_source = 0.5, "default_0.5"
+        split_metadata["selection"] = {
+            "window": {"start": validate_offset, "stop": validate_stop},
+            "labels": "supplied_validation_labels",
+            "temperature": temperature,
+            "threshold": threshold,
+            "threshold_source": threshold_source,
+            "threshold_grid": frozen_grid,
+        }
+
+        # Selection is frozen; test predictions and labels below never feed back.
+        # Raw model scores drive ranking/selection; calibrated scores are
+        # reserved for the EV-threshold GO/NO-GO decision (temperature scaling
+        # can saturate and destroy the raw AUC ordering).
+        ranking_scores = strategy.predict(test_df).scores
+        decision_scores = (
+            ranking_scores
+            if temperature is None
+            else apply_temperature_scale(ranking_scores, temperature)
+        )
 
         # minimal market/portfolio shims; real runner should hydrate properly
-        bars = list(bars_provider.get_bars(bar_slice))
+        bars = list(bars_provider.get_bars(test_window))
         train_bars = list(bars_provider.get_bars(train_window))
         ts = bars[0].timestamp if bars else datetime.now(UTC)
         # Per-symbol market snapshot: first in-window bar per symbol plus an
@@ -686,7 +775,7 @@ def run_rolling(
                 raise ValueError("max_notional_per_symbol required when sizing_mode='continuous'")
             tracked: dict[str, Decimal] = {}
             continuous_orders = []
-            _ranking = ranking_scores if signal_output is not None else []
+            _ranking = ranking_scores
             _zero = Decimal("0")
             _one = Decimal("1")
             _two = Decimal("2")
@@ -719,27 +808,20 @@ def run_rolling(
                 if _od is not None:
                     continuous_orders.append(_od)
                     tracked[_bar.symbol] = max_notional_per_symbol * _target_dec / _bar.close
-        # Wrap scores into signals for risk engine; here we use threshold as a simple long/flat filter
-        # Build signals aligned to the validation bars using the calibrated scores.
+        # Wrap test scores into signals for the risk engine using the frozen threshold
+        # as a simple long/flat filter.
         signals: list[Signal] = []
-        threshold = (
-            fixed_threshold
-            if fixed_threshold is not None
-            else diag.threshold
-            if diag and diag.threshold is not None
-            else 0.5
-        )
         entry_threshold = float(threshold) + entry_threshold_margin
         effective_exit_threshold = (
             exit_threshold if exit_threshold is not None else float(threshold) - exit_hysteresis
         )
-        # Decision score (calibrated in the calibration branch) gates the
-        # long/flat GO/NO-GO via the EV-derived threshold; raw ranking score
+        # Decision score (temperature-scaled when calibrated) gates the
+        # long/flat GO/NO-GO via the frozen threshold; raw ranking score
         # carries strength so top-K / per-symbol selection and downstream
         # sizing keep the model's true (uncalibrated) ordering.
-        decision_iter = signal_output.scores if signal_output is not None else []
-        ranking_iter = ranking_scores if signal_output is not None else []
-        for bar, decision_score, rank_score in zip(bars, decision_iter, ranking_iter, strict=False):
+        for bar, decision_score, rank_score in zip(
+            bars, decision_scores, ranking_scores, strict=False
+        ):
             side = "long" if decision_score >= entry_threshold else "flat"
             signals.append(
                 Signal(
@@ -896,7 +978,7 @@ def run_rolling(
         results.append(
             FoldResult(
                 threshold=threshold,
-                calibration_params=calib.params,
+                calibration_params=calibration_params,
                 diagnostics={
                     "expected_value": diag.expected_value,
                     "precision": diag.precision,
@@ -906,10 +988,10 @@ def run_rolling(
                     "risk_signals": risk_signals,
                     "constraint_diagnostics": getattr(risk_result, "constraint_diagnostics", {}),
                     "sizing_rejections": getattr(risk_result, "sizing_rejections", {}),
-                    "calibration_raw_scores": calibration_raw_score_summary,
-                    "calibration_calibrated_scores": calibration_calibrated_score_summary,
-                    "test_raw_scores": test_raw_score_summary,
-                    "test_calibrated_scores": test_calibrated_score_summary,
+                    "validation_raw_scores": _score_summary(validate_scores),
+                    "validation_calibrated_scores": _score_summary(validate_decision_scores),
+                    "test_raw_scores": _score_summary(ranking_scores),
+                    "test_calibrated_scores": _score_summary(decision_scores),
                     "oos_auc": _roc_auc(ranking_scores, test_labels),
                     "oos_ic": _oos_ic(ranking_scores, bars, forward_horizon),
                 },

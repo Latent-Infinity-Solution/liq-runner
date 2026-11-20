@@ -10,6 +10,7 @@ from liq.core import Bar, OrderRequest, OrderSide, OrderType, PortfolioState
 from liq.core.fill import Fill
 from liq.datasets import WalkForwardSplit
 from liq.risk.config import MarketState, RiskConfig
+from liq.runner.calibration_adapter import calibrate_signal_output, select_threshold
 from liq.runner.runner import (
     FoldResult,
     _attach_protective_brackets,
@@ -18,6 +19,7 @@ from liq.runner.runner import (
     run_rolling,
 )
 from liq.signals.output import SignalOutput
+from liq.sim.calibration import apply_temperature_scale
 from liq.sim.config import ProviderConfig, SimulatorConfig
 from liq.sim.simulator import Simulator
 
@@ -27,9 +29,8 @@ class DummyStrategy:
         self._labels = labels
 
     def predict(self, features: pl.DataFrame) -> SignalOutput:
-        scores = pl.Series([0.9] * len(features))
-        labels = self._labels if self._labels is not None else pl.Series([0] * len(features))
-        return SignalOutput(scores=scores, labels=labels)
+        # No attached labels: the runner must supply validation outcomes itself.
+        return SignalOutput(scores=pl.Series([0.9] * len(features)))
 
 
 class DummyRiskEngine:
@@ -69,7 +70,7 @@ class DummyPortfolio:
         return PortfolioState(cash=Decimal("10000"), positions={}, timestamp=self._ts)
 
 
-def dummy_bars():
+def dummy_bars(n: int = 6):
     ts = datetime(2024, 1, 1, tzinfo=UTC)
     return [
         Bar(
@@ -81,7 +82,20 @@ def dummy_bars():
             close=Decimal("10"),
             volume=Decimal("1"),
         )
-        for _ in range(6)
+        for _ in range(n)
+    ]
+
+
+def _fold(
+    train: tuple[int, int] = (0, 1),
+    validate: tuple[int, int] = (1, 2),
+    test: tuple[int, int] = (2, 4),
+    **kwargs,
+) -> list[WalkForwardSplit]:
+    return [
+        WalkForwardSplit(
+            train=slice(*train), validate=slice(*validate), test=slice(*test), **kwargs
+        )
     ]
 
 
@@ -203,16 +217,15 @@ def test_run_rolling_returns_fold_results() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(train=(0, 2), validate=(2, 4), test=(4, 6)),
+        label_horizon_bars=0,
         sim_config=None,
     )
     assert results
     assert results[0].threshold > 0
     assert isinstance(results[0].metrics, dict)
-    assert results[0].slice_id is None
-    assert results[0].split_metadata is None
+    assert results[0].slice_id == "time_window:train=0-2|validate=2-4|test=4-6"
+    assert results[0].split_metadata is not None
     assert any("rolling_split" in rec.getMessage() for rec in records)
     assert any("fold_result" in rec.getMessage() for rec in records)
     logger.removeHandler(handler)
@@ -279,9 +292,8 @@ def test_run_rolling_sends_only_actionable_signals_to_risk() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5},
     )
@@ -328,9 +340,8 @@ def test_run_rolling_sends_strongest_actionable_signal_per_symbol_to_risk() -> N
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5},
     )
@@ -654,9 +665,8 @@ def test_continuous_sizing_rank_normalize_emits_orders_when_scores_all_below_hal
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=4,
-        step=4,
+        splits=_fold(test=(2, 6)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         sizing_mode="continuous",
         sizing_fn="rank_normalize",
@@ -724,9 +734,8 @@ def test_run_rolling_continuous_sizing_emits_per_bar_rebalance_orders() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=4,
-        step=4,
+        splits=_fold(test=(2, 6)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         sizing_mode="continuous",
         max_notional_per_symbol=Decimal("1000"),
@@ -757,9 +766,8 @@ def test_run_rolling_records_oos_auc_in_diagnostics() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5},
     )
@@ -827,9 +835,8 @@ def test_run_rolling_builds_per_symbol_market_state_for_multi_symbol_panel() -> 
         bars_provider=DummyBars(bars),
         portfolio_provider=DummyPortfolio(ts0),
         risk_config=RiskConfig(max_positions=20),
-        train_size=4,
-        valid_size=4,
-        step=4,
+        splits=_fold(train=(0, 2), validate=(2, 4), test=(4, 12)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5},
     )
@@ -903,9 +910,8 @@ def test_run_rolling_adds_exit_orders_on_flat_signal_after_entry() -> None:
         bars_provider=DummyBars(bars),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=4,
-        step=4,
+        splits=_fold(test=(2, 6)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5, "max_signals_per_symbol": None},
     )
@@ -989,9 +995,8 @@ def test_run_rolling_exit_threshold_delays_close_until_score_breaks_lower_band()
         bars_provider=DummyBars(bars),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=3,
-        step=3,
+        splits=_fold(test=(2, 5)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5, "exit_threshold": 0.3},
     )
@@ -1064,9 +1069,8 @@ def test_run_rolling_min_hold_bars_delays_close_after_entry() -> None:
         bars_provider=DummyBars(bars),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=3,
-        step=3,
+        splits=_fold(test=(2, 5)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5, "min_hold_bars": 2},
     )
@@ -1139,9 +1143,8 @@ def test_run_rolling_exit_hysteresis_delays_close_until_score_breaks_lower_band(
         bars_provider=DummyBars(bars),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=3,
-        step=3,
+        splits=_fold(test=(2, 5)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5, "exit_hysteresis": 0.1},
     )
@@ -1214,9 +1217,8 @@ def test_run_rolling_max_hold_bars_closes_without_flat_signal() -> None:
         bars_provider=DummyBars(bars),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=3,
-        step=3,
+        splits=_fold(test=(2, 5)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5, "max_hold_bars": 2},
     )
@@ -1236,9 +1238,8 @@ def test_run_rolling_rejects_invalid_exit_policy_config() -> None:
             bars_provider=DummyBars(dummy_bars()),
             portfolio_provider=DummyPortfolio(datetime(2024, 1, 1, tzinfo=UTC)),
             risk_config=RiskConfig(max_positions=20),
-            train_size=2,
-            valid_size=2,
-            step=2,
+            splits=_fold(),
+            label_horizon_bars=0,
             threshold_cfg={"fixed_threshold": 0.5, "exit_hysteresis": -0.1},
         )
 
@@ -1253,9 +1254,8 @@ def test_run_rolling_rejects_invalid_entry_policy_config() -> None:
         "bars_provider": DummyBars(dummy_bars()),
         "portfolio_provider": DummyPortfolio(datetime(2024, 1, 1, tzinfo=UTC)),
         "risk_config": RiskConfig(max_positions=20),
-        "train_size": 2,
-        "valid_size": 2,
-        "step": 2,
+        "splits": _fold(),
+        "label_horizon_bars": 0,
     }
 
     with pytest.raises(ValueError, match="threshold_cfg.entry_threshold_margin must be >= 0"):
@@ -1295,9 +1295,8 @@ def test_run_rolling_entry_threshold_margin_filters_weak_edge_signals() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={
             "fixed_threshold": 0.5,
@@ -1347,9 +1346,8 @@ def test_run_rolling_min_entry_spacing_bars_reduces_same_symbol_churn() -> None:
         bars_provider=DummyBars(bars),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=4,
-        step=4,
+        splits=_fold(test=(2, 6)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={
             "fixed_threshold": 0.5,
@@ -1387,9 +1385,8 @@ def test_run_rolling_can_send_multiple_actionable_signals_per_symbol_to_risk() -
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5, "max_signals_per_symbol": 2},
     )
@@ -1417,9 +1414,8 @@ def test_run_rolling_can_send_multiple_actionable_signals_per_symbol_to_risk() -
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5},
     )
@@ -1431,8 +1427,8 @@ def test_run_rolling_can_send_multiple_actionable_signals_per_symbol_to_risk() -
 
 
 def test_run_rolling_dynamic_quantile_grid_uses_score_candidates() -> None:
-    features = pl.DataFrame({"f": [1, 2, 3, 4]})
-    labels = pl.Series([0, 1, 0, 1])
+    features = pl.DataFrame({"f": [1, 2, 3, 4, 5, 6]})
+    labels = pl.Series([0, 1, 0, 1, 0, 1])
     ts = datetime(2024, 1, 1, tzinfo=UTC)
 
     class QuantileGridStrategy:
@@ -1454,9 +1450,8 @@ def test_run_rolling_dynamic_quantile_grid_uses_score_candidates() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(train=(0, 2), validate=(2, 4), test=(4, 6)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={
             "threshold_grid_mode": "quantile",
@@ -1465,16 +1460,17 @@ def test_run_rolling_dynamic_quantile_grid_uses_score_candidates() -> None:
         },
     )
 
-    # Strategy emits single-class labels, so calibration is unidentifiable and
-    # correctly returns identity (T=1.0); the quantile-1.0 grid candidate is
-    # therefore the raw max score (0.8), not an artificially spread value.
+    # calibration_split is 0, so no temperature is fitted: the quantile-1.0 grid
+    # candidate is the raw max validation score (0.8), selected against the
+    # supplied validation labels rather than the strategy-attached ones.
     assert results[0].threshold == pytest.approx(0.8)
     assert results[0].diagnostics["trades"] == 1
 
 
 def test_run_rolling_threshold_grid_restricts_search_candidates() -> None:
-    features = pl.DataFrame({"f": [1, 2, 3, 4]})
-    labels = pl.Series([0, 1, 0, 1])
+    features = pl.DataFrame({"f": [1, 2, 3, 4, 5, 6]})
+    # Supplied validation outcomes (rows 2-3) are both positive.
+    labels = pl.Series([0, 1, 1, 1, 0, 1])
     ts = datetime(2024, 1, 1, tzinfo=UTC)
 
     class GridStrategy:
@@ -1496,9 +1492,8 @@ def test_run_rolling_threshold_grid_restricts_search_candidates() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(train=(0, 2), validate=(2, 4), test=(4, 6)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"threshold_grid": [0.5], "min_trades_per_window": 1},
     )
@@ -1539,17 +1534,17 @@ def test_run_rolling_with_calibration_and_constraints() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"top_signals": 1},
         calibration_split=0.1,
     )
     assert results
     diagnostics = results[0].diagnostics
-    assert diagnostics["calibration_raw_scores"]["count"] == 1
-    assert diagnostics["calibration_calibrated_scores"]["count"] == 1
+    assert diagnostics["validation_raw_scores"]["count"] == 1
+    assert diagnostics["validation_calibrated_scores"]["count"] == 1
+    assert results[0].split_metadata["calibration"] == {"start": 1, "stop": 2}
     assert diagnostics["test_raw_scores"]["count"] == 2
     assert diagnostics["test_calibrated_scores"]["count"] == 2
     assert diagnostics["test_calibrated_scores"]["min"] >= 0.0
@@ -1607,9 +1602,8 @@ def test_run_rolling_uses_raw_scores_for_strength_not_saturated_calibration(
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"fixed_threshold": 0.5},
         calibration_split=0.1,
@@ -1624,8 +1618,8 @@ def test_run_rolling_uses_raw_scores_for_strength_not_saturated_calibration(
 
 
 def test_run_rolling_without_calibration_split_records_score_diagnostics() -> None:
-    features = pl.DataFrame({"f": [1, 2, 3, 4]})
-    labels = pl.Series([0, 1, 0, 1])
+    features = pl.DataFrame({"f": [1, 2, 3, 4, 5, 6]})
+    labels = pl.Series([0, 1, 0, 1, 0, 1])
     ts = datetime(2024, 1, 1, tzinfo=UTC)
 
     class VaryingScoreStrategy:
@@ -1646,16 +1640,16 @@ def test_run_rolling_without_calibration_split_records_score_diagnostics() -> No
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
+        splits=_fold(train=(0, 2), validate=(2, 4), test=(4, 6)),
+        label_horizon_bars=0,
         sim_config=SimulatorConfig(),
         threshold_cfg={"top_signals": 1},
     )
 
     diagnostics = results[0].diagnostics
-    assert diagnostics["calibration_raw_scores"]["count"] == 2
-    assert diagnostics["calibration_calibrated_scores"]["count"] == 2
+    assert diagnostics["validation_raw_scores"]["count"] == 2
+    assert diagnostics["validation_calibrated_scores"]["count"] == 2
+    assert results[0].calibration_params == {}
     assert diagnostics["test_raw_scores"]["count"] == 2
     assert diagnostics["test_calibrated_scores"]["count"] == 2
     assert diagnostics["test_raw_scores"]["min"] == 0.25
@@ -1672,15 +1666,15 @@ def test_run_rolling_with_walk_forward_splits_populates_slice_metadata() -> None
     splits = [
         WalkForwardSplit(
             train=slice(0, 2),
-            validate=slice(2, 4),
-            test=slice(4, 6),
+            validate=slice(3, 5),
+            test=slice(6, 8),
             slice_id="time_window:0:start=0:end=2",
             embargo_bars=1,
         ),
         WalkForwardSplit(
             train=slice(0, 2),
-            validate=slice(2, 4),
-            test=slice(4, 6),
+            validate=slice(3, 5),
+            test=slice(6, 8),
             slice_id="time_window:1:start=0:end=2",
             embargo_bars=1,
         ),
@@ -1692,13 +1686,11 @@ def test_run_rolling_with_walk_forward_splits_populates_slice_metadata() -> None
         strategy=DummyStrategy(),
         risk_engine=DummyRiskEngine(),
         simulator_factory=simulator_factory,
-        bars_provider=DummyBars(dummy_bars()),
+        bars_provider=DummyBars(dummy_bars(8)),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
         splits=splits,
+        label_horizon_bars=1,
     )
 
     assert len(results) == 2
@@ -1707,12 +1699,18 @@ def test_run_rolling_with_walk_forward_splits_populates_slice_metadata() -> None
     assert results[0].split_metadata is not None
     assert results[0].split_metadata["split_type"] == "WalkForwardSplit"
     assert results[0].split_metadata["embargo_bars"] == 1
-    assert results[0].split_metadata["train"]["start"] == 0
-    assert results[0].split_metadata["train"]["stop"] == 2
-    assert results[0].split_metadata["validate"]["start"] == 2
-    assert results[0].split_metadata["validate"]["stop"] == 4
-    assert results[0].split_metadata["test"]["start"] == 4
-    assert results[0].split_metadata["test"]["stop"] == 6
+    assert results[0].split_metadata["label_horizon_bars"] == 1
+    assert results[0].split_metadata["gaps"] == {"train_validate": 1, "validate_test": 1}
+    assert results[0].split_metadata["train"] == {"start": 0, "stop": 2}
+    assert results[0].split_metadata["validate"] == {"start": 3, "stop": 5}
+    assert results[0].split_metadata["test"] == {"start": 6, "stop": 8}
+    assert results[0].split_metadata["calibration"] is None
+    selection = results[0].split_metadata["selection"]
+    assert selection["window"] == {"start": 3, "stop": 5}
+    assert selection["labels"] == "supplied_validation_labels"
+    assert selection["temperature"] is None
+    assert selection["threshold"] == results[0].threshold
+    assert selection["threshold_source"] == "validation_ev_search"
     assert results[1].split_metadata is not None
     assert results[1].split_metadata["slice_id"] == "time_window:1:start=0:end=2"
 
@@ -1737,10 +1735,8 @@ def test_run_rolling_generates_deterministic_slice_id_when_missing() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
         splits=[split],
+        label_horizon_bars=0,
     )
     results_b = run_rolling(
         features=features,
@@ -1751,10 +1747,8 @@ def test_run_rolling_generates_deterministic_slice_id_when_missing() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
         splits=[split],
+        label_horizon_bars=0,
     )
 
     assert len(results_a) == 1
@@ -1765,15 +1759,15 @@ def test_run_rolling_generates_deterministic_slice_id_when_missing() -> None:
 
 
 def test_run_rolling_splits_metadata_keeps_structural_fields_separate_from_violations() -> None:
-    features = pl.DataFrame({"f": [1, 2, 3, 4, 5, 6, 7, 8]})
-    labels = pl.Series([0, 1, 0, 1, 0, 1, 0, 1])
+    features = pl.DataFrame({"f": list(range(10))})
+    labels = pl.Series([0, 1] * 5)
     ts = datetime(2024, 1, 1, tzinfo=UTC)
 
     split = WalkForwardSplit(
         train=slice(0, 2),
-        validate=slice(2, 4),
-        test=slice(4, 6),
-        lockbox=slice(6, 7),
+        validate=slice(4, 6),
+        test=slice(8, 9),
+        lockbox=slice(9, 10),
         embargo_bars=2,
     )
 
@@ -1783,13 +1777,11 @@ def test_run_rolling_splits_metadata_keeps_structural_fields_separate_from_viola
         strategy=DummyStrategy(),
         risk_engine=RiskEngineWithConstraintViolation(),
         simulator_factory=dummy_simulator_factory,
-        bars_provider=DummyBars(dummy_bars()),
+        bars_provider=DummyBars(dummy_bars(10)),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
         splits=[split],
+        label_horizon_bars=0,
         sim_config=None,
     )
 
@@ -1800,8 +1792,8 @@ def test_run_rolling_splits_metadata_keeps_structural_fields_separate_from_viola
     assert result.split_metadata["embargo_bars"] == 2
     assert result.split_metadata["split_type"] == "WalkForwardSplit"
     assert result.split_metadata["lockbox"] is not None
-    assert result.split_metadata["lockbox"]["start"] == 6
-    assert result.split_metadata["lockbox"]["stop"] == 7
+    assert result.split_metadata["lockbox"]["start"] == 9
+    assert result.split_metadata["lockbox"]["stop"] == 10
     assert result.constraint_violations == {"future_reference": 0.25}
     assert "future_reference" not in result.split_metadata
 
@@ -1827,10 +1819,8 @@ def test_downstream_cache_keying_can_use_fold_slice_id() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
         splits=[split],
+        label_horizon_bars=0,
     )
     second_run = run_rolling(
         features=features,
@@ -1841,10 +1831,8 @@ def test_downstream_cache_keying_can_use_fold_slice_id() -> None:
         bars_provider=DummyBars(dummy_bars()),
         portfolio_provider=DummyPortfolio(ts),
         risk_config=RiskConfig(max_positions=20),
-        train_size=2,
-        valid_size=2,
-        step=2,
         splits=[split],
+        label_horizon_bars=0,
     )
 
     strategy_hash = "strategy_hash_abc"
@@ -1867,3 +1855,290 @@ def test_downstream_cache_keying_can_use_fold_slice_id() -> None:
 
     assert evaluation_count == 1
     assert (strategy_hash, split.slice_id) in cache
+
+
+# Selection-leakage regressions: 12 index-placeholder rows, horizon-1 labels,
+# train [0, 4) | gap | validate [5, 9) | gap | test [10, 12) (unequal lengths).
+SELECTION_F = [0.1, 0.9, 0.2, 0.8, 0.5, 0.3, 0.8, 0.6, 0.4, 0.5, 0.85, 0.2]
+SELECTION_LABELS = [0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]
+SELECTION_FOLD = WalkForwardSplit(train=slice(0, 4), validate=slice(5, 9), test=slice(10, 12))
+
+
+class FeatureScoreStrategy:
+    """Scores are the feature values; records every fit/predict window."""
+
+    def __init__(self, attached_label: int | None = None) -> None:
+        self.calls: list[tuple[str, list[float]]] = []
+        self._attached_label = attached_label
+
+    def fit(self, features: pl.DataFrame, labels: pl.Series | None = None) -> None:
+        self.calls.append(("fit", features["f"].to_list()))
+
+    def predict(self, features: pl.DataFrame) -> SignalOutput:
+        self.calls.append(("predict", features["f"].to_list()))
+        attached = (
+            None
+            if self._attached_label is None
+            else pl.Series([self._attached_label] * len(features))
+        )
+        return SignalOutput(scores=features["f"].cast(pl.Float64), labels=attached)
+
+
+class OrderPerSignalRiskEngine:
+    def process_signals(self, signals, portfolio, market, config):  # noqa: ARG002
+        orders = [
+            OrderRequest(
+                symbol=signal.symbol,
+                quantity=Decimal("1"),
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                timestamp=signal.timestamp,
+            )
+            for signal in signals
+        ]
+        return RiskResult(orders, constraints={})
+
+
+class RecordingSimulator(NoOrderSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.orders: list[tuple[OrderSide, Decimal, datetime]] = []
+
+    def run(self, orders, bars):
+        self.orders = [(o.side, o.quantity, o.timestamp) for o in orders]
+        return super().run(orders, bars)
+
+
+class RecordingBars(DummyBars):
+    def __init__(self, bars) -> None:
+        super().__init__(bars)
+        self.requested: list[slice] = []
+
+    def get_bars(self, split: slice):
+        self.requested.append(split)
+        return super().get_bars(split)
+
+
+def _run_selection_case(**overrides):
+    ts = datetime(2024, 1, 1, tzinfo=UTC)
+    bars = [
+        Bar(
+            symbol="BTC_USDT",
+            timestamp=ts.replace(hour=i),
+            open=Decimal("10"),
+            high=Decimal("10"),
+            low=Decimal("10"),
+            close=Decimal("10"),
+            volume=Decimal("1"),
+        )
+        for i in range(len(SELECTION_F))
+    ]
+    strategy = overrides.pop("strategy", None) or FeatureScoreStrategy()
+    simulator = RecordingSimulator()
+    bars_provider = RecordingBars(bars)
+    kwargs = {
+        "features": pl.DataFrame({"f": SELECTION_F}),
+        "labels": pl.Series(SELECTION_LABELS),
+        "strategy": strategy,
+        "risk_engine": OrderPerSignalRiskEngine(),
+        "simulator_factory": lambda: simulator,
+        "bars_provider": bars_provider,
+        "portfolio_provider": DummyPortfolio(ts),
+        "risk_config": RiskConfig(max_positions=20),
+        "splits": [SELECTION_FOLD],
+        "label_horizon_bars": 1,
+        "sim_config": SimulatorConfig(),
+        "threshold_cfg": {"max_signals_per_symbol": None},
+    }
+    kwargs.update(overrides)
+    return run_rolling(**kwargs), simulator, strategy, bars_provider
+
+
+def _labels_with(**rows: int | None) -> pl.Series:
+    values: list[int | None] = list(SELECTION_LABELS)
+    for row, value in rows.items():
+        values[int(row.removeprefix("r"))] = value
+    return pl.Series(values)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"splits": None}, "explicit WalkForwardSplit"),
+        ({"splits": []}, "at least one fold"),
+        ({"calibration_split": 1.5}, r"calibration_split must be within \[0, 1\]"),
+        ({"label_horizon_bars": -1}, "label_horizon_bars must be >= 0"),
+        ({"labels": pl.Series(SELECTION_LABELS[:-1])}, "align row-for-row"),
+        ({"labels": _labels_with(r6=None)}, "validation labels must be present"),
+        (
+            {"splits": _fold((0, 5), (4, 9), (10, 12))},
+            "train must end before validate starts",
+        ),
+        (
+            {"splits": _fold((5, 9), (0, 4), (10, 12))},
+            "train must end before validate starts",
+        ),
+        (
+            {"splits": _fold((0, 4), (10, 12), (5, 9))},
+            "validate must end before test starts",
+        ),
+        (
+            {"splits": _fold((0, 4), (4, 8), (8, 12), embargo_bars=1), "label_horizon_bars": 0},
+            "train->validate gap of 0 rows is below embargo_bars=1",
+        ),
+        (
+            {"splits": _fold((0, 4), (5, 9), (10, 12)), "label_horizon_bars": 2},
+            "train labels mature at or after validate start",
+        ),
+        (
+            {"splits": _fold((0, 3), (5, 9), (10, 12)), "label_horizon_bars": 2},
+            "validate labels mature at or after test start",
+        ),
+        (
+            {
+                "splits": [
+                    WalkForwardSplit(train=slice(0, 4), validate=slice(5, 9, 2), test=slice(10, 12))
+                ]
+            },
+            "validate slice must be contiguous",
+        ),
+        (
+            {
+                "splits": [
+                    WalkForwardSplit(train=slice(None, 4), validate=slice(5, 9), test=slice(10, 12))
+                ]
+            },
+            "train slice requires explicit start and stop",
+        ),
+        ({"splits": _fold((0, 4), (5, 5), (10, 12))}, "must be nonempty"),
+        ({"splits": _fold((0, 4), (5, 9), (10, 13))}, r"within \[0, 12\)"),
+    ],
+)
+def test_run_rolling_refuses_invalid_contract_before_any_side_effect(overrides, match) -> None:
+    # A valid leading fold (gaps of 2) proves every fold is validated before any executes.
+    if overrides.get("splits"):
+        leading = _fold((0, 2), (4, 8), (10, 12))
+        overrides = {**overrides, "splits": [*leading, *overrides["splits"]]}
+    strategy = FeatureScoreStrategy()
+    with pytest.raises(ValueError, match=match):
+        _run_selection_case(strategy=strategy, **overrides)
+    assert strategy.calls == []
+
+
+def test_run_rolling_refusal_touches_no_provider_or_simulator() -> None:
+    strategy = FeatureScoreStrategy()
+    bars = RecordingBars([])
+    simulator_calls: list[int] = []
+    with pytest.raises(ValueError, match="explicit WalkForwardSplit"):
+        _run_selection_case(
+            strategy=strategy,
+            splits=None,
+            bars_provider=bars,
+            simulator_factory=lambda: simulator_calls.append(1),
+        )
+    assert (strategy.calls, bars.requested, simulator_calls) == ([], [], [])
+
+
+def test_run_rolling_accepts_gap_equal_to_label_horizon_and_embargo() -> None:
+    results, simulator, strategy, bars_provider = _run_selection_case(
+        splits=_fold((0, 3), (5, 8), (10, 12), embargo_bars=2), label_horizon_bars=2
+    )
+    assert results[0].split_metadata["gaps"] == {"train_validate": 2, "validate_test": 2}
+    assert strategy.calls[0] == ("fit", SELECTION_F[0:3])
+
+
+def test_run_rolling_zero_calibration_selects_threshold_on_validation_outcomes() -> None:
+    # Strategy attaches all-zero labels; the supplied validation outcomes must win.
+    results, simulator, strategy, bars_provider = _run_selection_case(
+        strategy=FeatureScoreStrategy(attached_label=0), calibration_split=0.0
+    )
+    result = results[0]
+    validation = SignalOutput(
+        scores=pl.Series(SELECTION_F[5:9]), labels=pl.Series(SELECTION_LABELS[5:9])
+    )
+    zero_labelled = SignalOutput(scores=validation.scores, labels=pl.Series([0, 0, 0, 0]))
+    assert result.threshold == select_threshold(validation).threshold
+    assert result.threshold != select_threshold(zero_labelled).threshold
+    assert result.calibration_params == {}
+    assert result.split_metadata["calibration"] is None
+    assert result.split_metadata["selection"]["temperature"] is None
+    assert result.split_metadata["selection"]["threshold_source"] == "validation_ev_search"
+    assert result.diagnostics["validation_raw_scores"]["count"] == 4
+    assert result.diagnostics["test_raw_scores"]["count"] == 2
+    # Fit on train only; validation predicted before test; only test bars simulated.
+    assert strategy.calls == [
+        ("fit", SELECTION_F[0:4]),
+        ("predict", SELECTION_F[5:9]),
+        ("predict", SELECTION_F[10:12]),
+    ]
+    assert slice(10, 12) in bars_provider.requested
+    assert slice(5, 9) not in bars_provider.requested
+
+
+def test_run_rolling_temperature_fits_on_validation_prefix_with_supplied_labels() -> None:
+    # Strategy attaches no labels (labels=None); zero-filled labels would yield T=1.
+    results, simulator, strategy, bars_provider = _run_selection_case(calibration_split=0.5)
+    result = results[0]
+    prefix = SignalOutput(
+        scores=pl.Series(SELECTION_F[5:7]), labels=pl.Series(SELECTION_LABELS[5:7])
+    )
+    expected = calibrate_signal_output(prefix)
+    temperature = expected.params["temperature"]
+    assert result.calibration_params == expected.params
+    assert temperature != 1.0
+    assert result.split_metadata["calibration"] == {"start": 5, "stop": 7}
+    assert result.split_metadata["selection"]["temperature"] == temperature
+    # Threshold is selected on the full validation window after fixed scaling.
+    validation = SignalOutput(
+        scores=apply_temperature_scale(pl.Series(SELECTION_F[5:9]), temperature),
+        labels=pl.Series(SELECTION_LABELS[5:9]),
+    )
+    assert result.threshold == select_threshold(validation).threshold
+
+
+@pytest.mark.parametrize("calibration_split", [0.0, 0.5, 1.0])
+def test_run_rolling_selection_is_invariant_to_binary_or_ternary_outcomes(
+    calibration_split: float,
+) -> None:
+    ternary_labels = pl.Series([0, 1, -1, 1, 0, 0, 1, -1, 1, 0, 1, -1])
+    binary_labels = pl.Series([0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0])
+    features = pl.DataFrame({"f": SELECTION_F[:5] + [0.3, 0.6, 0.9, 0.8] + SELECTION_F[9:]})
+    binary, binary_sim, *_ = _run_selection_case(
+        features=features, labels=binary_labels, calibration_split=calibration_split
+    )
+    ternary, ternary_sim, *_ = _run_selection_case(
+        features=features, labels=ternary_labels, calibration_split=calibration_split
+    )
+
+    assert ternary[0].calibration_params == binary[0].calibration_params
+    assert ternary[0].threshold == binary[0].threshold
+    for key in ("expected_value", "precision", "recall", "trades", "validation_calibrated_scores"):
+        assert ternary[0].diagnostics[key] == binary[0].diagnostics[key]
+    assert ternary[0].split_metadata["selection"] == binary[0].split_metadata["selection"]
+    assert ternary_sim.orders == binary_sim.orders
+
+
+def test_run_rolling_explicit_zero_calibration_split_is_preserved() -> None:
+    results, *_ = _run_selection_case(
+        calibration_split=0.0, threshold_cfg={"calibration_split": 0.5}
+    )
+    assert results[0].calibration_params == {}
+    assert results[0].split_metadata["calibration_split"] == 0.0
+
+
+@pytest.mark.parametrize("calibration_split", [0.0, 0.5])
+def test_run_rolling_selection_and_orders_are_invariant_to_test_labels(
+    calibration_split: float,
+) -> None:
+    base, base_sim, *_ = _run_selection_case(calibration_split=calibration_split)
+    flipped, flipped_sim, *_ = _run_selection_case(
+        calibration_split=calibration_split, labels=_labels_with(r10=0, r11=1)
+    )
+    assert flipped[0].threshold == base[0].threshold
+    assert flipped[0].calibration_params == base[0].calibration_params
+    assert flipped[0].split_metadata["selection"] == base[0].split_metadata["selection"]
+    assert base_sim.orders
+    assert flipped_sim.orders == base_sim.orders
+    # Test labels reach reporting only.
+    assert base[0].diagnostics["oos_auc"] == 1.0
+    assert flipped[0].diagnostics["oos_auc"] == 0.0

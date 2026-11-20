@@ -7,6 +7,7 @@ from decimal import Decimal
 import polars as pl
 
 from liq.core import Bar, OrderRequest, OrderSide, OrderType, PortfolioState
+from liq.datasets import WalkForwardSplit
 from liq.risk.config import MarketState, RiskConfig
 from liq.runner.runner import run_rolling
 from liq.signals import Signal
@@ -17,13 +18,11 @@ from liq.sim.simulator import Simulator
 
 class ExampleStrategy:
     def fit(self, features: pl.DataFrame, labels: pl.Series | None = None) -> None:
-        _ = features
-        self.labels = labels
+        _ = (features, labels)
 
     def predict(self, features: pl.DataFrame) -> SignalOutput:
-        scores = pl.Series([0.9] * len(features))
-        labels = self.labels if self.labels is not None else pl.Series([0] * len(features))
-        return SignalOutput(scores=scores, labels=labels)
+        # The runner supplies validation outcomes; predictions need no labels.
+        return SignalOutput(scores=pl.Series([0.9] * len(features)))
 
 
 class ExampleRiskEngine:
@@ -93,13 +92,17 @@ def build_bars() -> list[Bar]:
             close=Decimal("10"),
             volume=Decimal("1"),
         )
-        for _ in range(5)
+        for _ in range(9)
     ]
 
 
 def main() -> None:
-    features = pl.DataFrame({"f": [1, 2, 3, 4, 5]})
-    labels = pl.Series([0, 1, 0, 1, 0])
+    features = pl.DataFrame({"f": [1, 2, 3, 4, 5, 6, 7, 8, 9]})
+    labels = pl.Series([0, 1, 0, 1, 0, 1, 0, 1, 0])
+    # Labels mature one row later, so each window is separated by a one-row gap.
+    splits = [
+        WalkForwardSplit(train=slice(0, 3), validate=slice(4, 6), test=slice(7, 9), embargo_bars=1)
+    ]
     results = run_rolling(
         features=features,
         labels=labels,
@@ -109,9 +112,8 @@ def main() -> None:
         bars_provider=ExampleBars(build_bars()),
         portfolio_provider=ExamplePortfolioProvider(datetime(2024, 1, 1, tzinfo=UTC)),
         risk_config=RiskConfig(),
-        train_size=2,
-        valid_size=2,
-        step=1,
+        splits=splits,
+        label_horizon_bars=1,
     )
     for fold in results:
         print("Threshold", fold.threshold, "Metrics", fold.metrics)
