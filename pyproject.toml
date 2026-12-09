@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Office/Business :: Financial",
     "Typing :: Typed",
 ]
@@ -30,6 +31,7 @@ dependencies = [
     "liq-signals>=0.1.1",
     "liq-sim>=0.1.1",
     "polars>=0.20",
+    "polars>=2; python_version >= '3.15'",
 ]
 
 [project.scripts]
