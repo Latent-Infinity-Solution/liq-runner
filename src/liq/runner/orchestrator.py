@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,5 +30,5 @@ class Orchestrator:
     def apply_pipeline(self, series: Iterable[float], ctx: RunContext) -> list[float]:
         return self.pipeline_manager.apply(series, ctx.pipeline_state)
 
-    def evaluate_drift(self, statistics: Iterable[float]) -> DriftAction:
+    def evaluate_drift(self, statistics: Collection[float]) -> DriftAction:
         return self.drift_manager.evaluate(statistics)

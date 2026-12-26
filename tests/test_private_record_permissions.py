@@ -1,5 +1,6 @@
 """Private publication validates the new file before payload and final linking."""
 
+import io
 import os
 import stat
 from collections.abc import Iterator
@@ -37,9 +38,11 @@ def test_partial_payload_write_failure_removes_pending_without_publishing(
     original_fdopen = os.fdopen
 
     @contextmanager
-    def interrupted(descriptor: int, mode: str) -> Iterator[_InterruptedWriter]:
-        assert mode == "wb"
-        with original_fdopen(descriptor, "wb") as stream:
+    def interrupted(
+        descriptor: int, mode: str, *, buffering: int, closefd: bool
+    ) -> Iterator[_InterruptedWriter]:
+        assert mode == "wb" and buffering == io.DEFAULT_BUFFER_SIZE and closefd is False
+        with original_fdopen(descriptor, "wb", buffering=buffering, closefd=closefd) as stream:
             yield _InterruptedWriter(stream)
 
     with pin_directory(tmp_path, private=True) as directory:

@@ -1,7 +1,6 @@
 """Supervisor claims remain attached to their original directory identities."""
 
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -9,6 +8,14 @@ import pytest
 
 from liq.runner import bounded_attempt
 from liq.runner.bounded_attempt import AttemptSpec, run_once
+
+
+class CompletedClaimProcess:
+    """A finite completed acquisition retaining the actual path-replacement seam."""
+
+    def wait(self, timeout: float) -> int:
+        assert timeout >= 0
+        return 0
 
 
 def test_parent_claim_records_directory_identity(tmp_path: Path) -> None:
@@ -31,7 +38,7 @@ def test_replaced_directory_retains_claim_without_success(
     destination = tmp_path / "attempt"
     retained = tmp_path / "retained"
 
-    def replace_claim(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    def replace_claim(command: tuple[str, ...], **kwargs: int | Path) -> CompletedClaimProcess:
         assert (destination / "attempt.json").read_bytes() == b"{}"
         assert (destination / "claim.json").is_file()
         destination.rename(retained)
@@ -39,9 +46,9 @@ def test_replaced_directory_retains_claim_without_success(
             destination.symlink_to(retained, target_is_directory=True)
         else:
             destination.mkdir()
-        return subprocess.CompletedProcess([sys.executable], 0)
+        return CompletedClaimProcess()
 
-    monkeypatch.setattr(bounded_attempt.subprocess, "run", replace_claim)
+    monkeypatch.setattr(bounded_attempt.subprocess, "Popen", replace_claim)
     spec = AttemptSpec((sys.executable, "-c", "pass"), b"{}", 5.0)
     with pytest.raises(PermissionError, match="Claim directory path changed"):
         run_once(destination, spec)

@@ -4,7 +4,7 @@ import json
 import math
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -28,17 +28,24 @@ def claim_directory(destination: Path) -> None:
 
 @dataclass(frozen=True, slots=True)
 class AttemptSpec:
-    """A child command, pre-request receipt, and finite wall-time budget."""
+    """A child command, receipt, execution deadline and separate cleanup budget."""
 
     command: tuple[str, ...]
     receipt: bytes
     timeout_seconds: float
+    cleanup_timeout_seconds: float = field(default=5.0, kw_only=True)
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("A finite positive timeout is required")
         if not self.command:
             raise ValueError("A worker command is required")
+        if (
+            isinstance(self.cleanup_timeout_seconds, bool)
+            or not math.isfinite(self.cleanup_timeout_seconds)
+            or self.cleanup_timeout_seconds <= 0
+        ):
+            raise ValueError("A finite positive cleanup timeout is required")
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +55,25 @@ class AttemptOutcome:
     category: Literal["COMPLETED", "TIMED_OUT", "SPAWN_ERROR"]
     returncode: int | None
     elapsed_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptSupervisionEvent:
+    """Safe ordered facts without native exception messages or command details."""
+
+    phase: Literal["execution", "kill", "reap"]
+    kind: Literal["timeout", "os_error"]
+    errno: int | None
+
+
+class AttemptSupervisionError(RuntimeError):
+    """Retained claim with incomplete supervision; reaped means observed, not inferred."""
+
+    def __init__(self, pid: int, reaped: bool, events: tuple[AttemptSupervisionEvent, ...]) -> None:
+        super().__init__("Worker supervision could not complete")
+        self.pid = pid
+        self.reaped = reaped
+        self.events = events
 
 
 def publish_once(path: Path, payload: bytes) -> None:
@@ -62,7 +88,10 @@ def run_once(destination: Path, spec: AttemptSpec, *, private: bool = False) -> 
     The worker must not spawn descendants. Its stdout/stderr are discarded to
     prevent accidental credential disclosure; it publishes minimized artifacts
     separately. A supervisor receipt is not a claim that the worker succeeded.
-    Timeout bounds worker execution; durable supervisor bookkeeping follows it.
+    Timeout bounds execution, followed by the declared cleanup observation budget
+    and durable bookkeeping. Acquisition, filesystem durability and kernel stalls
+    are not hard bounded. Refused termination can leave reaping unconfirmed;
+    AttemptSupervisionError retains the claim without a supervisor record.
     Private mode uses owner-only claims and refuses permission drift; it does
     not grant data-access authority or defend against a malicious same-UID child.
     """
@@ -90,23 +119,49 @@ def _run_once(destination: Path, spec: AttemptSpec, *, private: bool) -> Claimed
 
 def _supervise(destination: Path, spec: AttemptSpec, started: float) -> AttemptOutcome:
     remaining = spec.timeout_seconds - (time.monotonic() - started)
-    category: Literal["COMPLETED", "TIMED_OUT", "SPAWN_ERROR"] = "TIMED_OUT"
-    returncode: int | None = None
-    if remaining > 0:
+    if remaining <= 0:
+        return AttemptOutcome("TIMED_OUT", None, time.monotonic() - started)
+    try:
+        process = subprocess.Popen(
+            spec.command,
+            cwd=destination,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return AttemptOutcome("SPAWN_ERROR", None, time.monotonic() - started)
+    events: list[AttemptSupervisionEvent] = []
+    try:
+        remaining = max(0.0, spec.timeout_seconds - (time.monotonic() - started))
+        returncode = process.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        events.append(AttemptSupervisionEvent("execution", "timeout", None))
+    except OSError as error:
+        events.append(AttemptSupervisionEvent("execution", "os_error", error.errno))
+    else:
+        return AttemptOutcome("COMPLETED", returncode, time.monotonic() - started)
+    cleanup_deadline = time.monotonic() + spec.cleanup_timeout_seconds
+    reaped = False
+    try:
+        if process.poll() is None:
+            process.kill()
+        else:
+            reaped = True
+    except OSError as error:
+        events.append(AttemptSupervisionEvent("kill", "os_error", error.errno))
+    try:
+        process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+        reaped = True
+    except subprocess.TimeoutExpired:
+        events.append(AttemptSupervisionEvent("reap", "timeout", None))
+    except OSError as error:
+        events.append(AttemptSupervisionEvent("reap", "os_error", error.errno))
+    if len(events) > 1 or events[0].kind == "os_error":
         try:
-            completed = subprocess.run(
-                spec.command,
-                cwd=destination,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=remaining,
-                check=False,
-            )
-            category = "COMPLETED"
-            returncode = completed.returncode
-        except subprocess.TimeoutExpired:
-            category = "TIMED_OUT"
-        except OSError:
-            category = "SPAWN_ERROR"
-    return AttemptOutcome(category, returncode, time.monotonic() - started)
+            raise AttemptSupervisionError(process.pid, reaped, tuple(events))
+        except AttemptSupervisionError as error:
+            # A caller may still be handling a native exception.
+            error.__context__ = None
+            raise
+    return AttemptOutcome("TIMED_OUT", None, time.monotonic() - started)

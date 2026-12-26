@@ -35,8 +35,8 @@ from liq.risk.config import RiskConfig
 # bars_provider / portfolio_provider supply bars and initial PortfolioState per fold
 
 results = run_rolling(
-    features=pl.DataFrame({"f": [1,2,3]}),
-    labels=pl.Series([0,1,0]),
+    features=pl.DataFrame({"f": [1, 2, 3]}),
+    labels=pl.Series([0, 1, 0]),
     strategy=my_strategy,
     risk_engine=my_risk_engine,
     simulator_factory=my_sim_factory,
@@ -59,6 +59,16 @@ uv run python -m liq.runner.cli --spec examples/pipeline.json --dry-run --print-
 ```
 
 See `examples/rolling_runner_example.py` for a runnable end-to-end dummy wiring.
+
+## FX-Fix fixed LIQ-data checks
+
+Run the fixed FX-Fix LIQ-data checks through the runner's owned-runtime helper:
+
+```bash
+liq-runner --fx-fix-liq-data-fixed-checks --runtime-root /path/to/owned-runtime
+```
+
+This mode runs only the three fixed LIQ-data selectors and validates their diagnostic receipt. It is not a full project test suite; run the configured project suites separately to enforce their coverage thresholds.
 
 ## Cost book and run provenance
 
@@ -127,7 +137,9 @@ from liq.runner import Orchestrator, PipelineState
 from liq.features.pipeline import FeaturePipeline
 
 orch = Orchestrator(FeaturePipeline.from_dict)
-ctx = PipelineState(data=FeaturePipeline(model_type="nn").fit_transform([1,2,3]) or {})  # placeholder state
+ctx = PipelineState(
+    data=FeaturePipeline(model_type="nn").fit_transform([1, 2, 3]) or {}
+)  # placeholder state
 drift_action = orch.evaluate_drift([0.3])
 ```
 

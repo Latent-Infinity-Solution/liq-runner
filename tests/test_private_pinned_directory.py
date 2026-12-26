@@ -11,9 +11,11 @@ import pytest
 
 from liq.runner.pinned_directory import pin_directory
 
+_run_private_case = subprocess.run
+
 
 def test_private_creation_is_atomic_under_permissive_umask(tmp_path: Path) -> None:
-    result = subprocess.run(
+    result = _run_private_case(
         (
             sys.executable,
             "-c",
@@ -49,7 +51,7 @@ def test_private_creation_is_atomic_under_permissive_umask(tmp_path: Path) -> No
 def test_private_publication_sets_exact_file_mode_under_restrictive_umask(
     tmp_path: Path,
 ) -> None:
-    result = subprocess.run(
+    result = _run_private_case(
         (
             sys.executable,
             "-c",
@@ -147,7 +149,7 @@ def test_public_directory_default_remains_compatible(tmp_path: Path) -> None:
 
 
 def test_private_creation_refuses_restrictive_directory_umask(tmp_path: Path) -> None:
-    result = subprocess.run(
+    result = _run_private_case(
         (
             sys.executable,
             "-c",

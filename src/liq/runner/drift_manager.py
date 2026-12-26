@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection
 from dataclasses import dataclass
 
 
@@ -26,7 +26,7 @@ class DriftManager:
         self.reduce_threshold = reduce_threshold
         self.min_multiplier = min_multiplier
 
-    def evaluate(self, statistics: Iterable[float]) -> DriftAction:
+    def evaluate(self, statistics: Collection[float]) -> DriftAction:
         max_stat = max(statistics) if statistics else 0.0
         if max_stat >= self.retrain_threshold:
             return DriftAction(

@@ -1,9 +1,10 @@
 """Descriptor-relative, one-use publication with directory-chain reconciliation."""
 
+import io
 import os
 import stat
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,19 @@ def _name(name: str) -> None:
 def _require_private(info: os.stat_result, mode: int) -> None:
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
         raise PermissionError("Private claim permissions refused")
+
+
+def _file_state(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_mode,
+        info.st_uid,
+        info.st_nlink,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,15 +78,20 @@ class PinnedDirectory:
             dir_fd=self._descriptor,
         )
         try:
-            with os.fdopen(descriptor, "wb") as stream:
-                if self._private:
-                    os.fchmod(stream.fileno(), 0o600)
-                    _require_private(os.fstat(stream.fileno()), 0o600)
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-                if self._private:
-                    _require_private(os.fstat(stream.fileno()), 0o600)
+            try:
+                with os.fdopen(
+                    descriptor, "wb", buffering=io.DEFAULT_BUFFER_SIZE, closefd=False
+                ) as stream:
+                    if self._private:
+                        os.fchmod(stream.fileno(), 0o600)
+                        _require_private(os.fstat(stream.fileno()), 0o600)
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    if self._private:
+                        _require_private(os.fstat(stream.fileno()), 0o600)
+            finally:
+                os.close(descriptor)
             self.check()
             os.link(
                 pending,
@@ -86,7 +105,10 @@ class PinnedDirectory:
         finally:
             os.unlink(pending, dir_fd=self._descriptor)
 
-    def read(self, name: str) -> bytes:
+    def read(self, name: str, *, byte_limit: int | None = None) -> bytes:
+        """Read a pinned record; an explicit limit also reconciles its file identity."""
+        if byte_limit is not None and (type(byte_limit) is not int or byte_limit <= 0):
+            raise ValueError("A positive integer read limit is required")
         _name(name)
         self.check()
         descriptor = os.open(
@@ -98,7 +120,18 @@ class PinnedDirectory:
                 raise PermissionError("Claim record is not a regular file")
             if self._private:
                 _require_private(info, 0o600)
-            payload = stream.read()
+            if byte_limit is not None and info.st_size > byte_limit:
+                raise ValueError("Claim record exceeds the read limit")
+            payload = stream.read() if byte_limit is None else stream.read(byte_limit + 1)
+            if byte_limit is not None:
+                after = os.fstat(stream.fileno())
+                current = os.stat(name, dir_fd=self._descriptor, follow_symlinks=False)
+                if (
+                    len(payload) != info.st_size
+                    or _file_state(info) != _file_state(after)
+                    or _file_state(info) != _file_state(current)
+                ):
+                    raise PermissionError("Claim record changed while reading")
             if self._private:
                 _require_private(os.fstat(stream.fileno()), 0o600)
         self.check()
@@ -108,7 +141,7 @@ class PinnedDirectory:
 @contextmanager
 def pin_directory(
     destination: Path, *, create: bool = False, private: bool = False
-) -> Iterator[PinnedDirectory]:
+) -> Generator[PinnedDirectory]:
     """Pin ancestors; private leaves require owner-only access without repairing modes.
 
     New private directories use mode 0700, subject to umask. A restrictive mask

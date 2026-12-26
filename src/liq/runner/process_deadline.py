@@ -5,7 +5,7 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Final, Literal, NoReturn
 
@@ -69,7 +69,7 @@ def _arm_deadline(deadline: float) -> None:
 
 
 @contextmanager
-def hard_process_deadline(seconds: float) -> Iterator[None]:
+def hard_process_deadline(seconds: float) -> Generator[None]:
     """Kill the worker on expiry; preserve any earlier absolute parent wall.
 
     Call only from the main thread of a descendant-free worker that explicitly

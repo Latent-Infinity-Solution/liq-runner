@@ -1,3 +1,4 @@
+import random
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -208,19 +209,23 @@ def test_run_rolling_returns_fold_results() -> None:
     logger = logging.getLogger("liq.runner.runner")
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
-    results = run_rolling(
-        features=features,
-        labels=labels,
-        strategy=DummyStrategy(),
-        risk_engine=DummyRiskEngine(),
-        simulator_factory=simulator_factory,
-        bars_provider=DummyBars(dummy_bars()),
-        portfolio_provider=DummyPortfolio(ts),
-        risk_config=RiskConfig(max_positions=20),
-        splits=_fold(train=(0, 2), validate=(2, 4), test=(4, 6)),
-        label_horizon_bars=0,
-        sim_config=None,
-    )
+    random_state = random.getstate()
+    try:
+        results = run_rolling(
+            features=features,
+            labels=labels,
+            strategy=DummyStrategy(),
+            risk_engine=DummyRiskEngine(),
+            simulator_factory=simulator_factory,
+            bars_provider=DummyBars(dummy_bars()),
+            portfolio_provider=DummyPortfolio(ts),
+            risk_config=RiskConfig(max_positions=20),
+            splits=_fold(train=(0, 2), validate=(2, 4), test=(4, 6)),
+            label_horizon_bars=0,
+            sim_config=None,
+        )
+    finally:
+        random.setstate(random_state)
     assert results
     assert results[0].threshold > 0
     assert isinstance(results[0].metrics, dict)

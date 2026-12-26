@@ -55,6 +55,7 @@ class TestCampaignScenarios:
             "single_name_us_ts_optimistic_v1",
             "single_name_us_ts_base_v1",
             "single_name_us_ts_stress_v1",
+            "participation_ts_base_v1",
             "oanda_fixed_spread_table_v1",
             "oanda_london_open_1p5x_v1",
             "oanda_fix_window_1p5x_v1",
@@ -137,6 +138,15 @@ class TestCampaignScenarios:
         # all on the single_name_us surface, stress = 2x the conservative base
         assert base.surface == "single_name_us"
         assert stress.params["round_trip_bps"] == 2 * base.params["round_trip_bps"]
+
+    def test_participation_scenario_reuses_ts_base_economics(self) -> None:
+        base = INTRADAY_CAMPAIGN_COST_BOOK_V1.resolve("single_name_us_ts_base_v1")
+        part = INTRADAY_CAMPAIGN_COST_BOOK_V1.resolve("participation_ts_base_v1")
+        assert part.surface == "single_name_us"
+        assert part.params["round_trip_bps"] == base.params["round_trip_bps"]
+        assert part.params["hedge_per_side_bps"] == base.params["hedge_per_side_bps"]
+        assert part.params["participation_rate"] == 0.10
+        assert part.params["participation_lot"] == 1.0
 
     def test_perp_gate_scenario_is_the_middle_one(self) -> None:
         middle = INTRADAY_CAMPAIGN_COST_BOOK_V1.resolve("binance_perp_middle_v1")

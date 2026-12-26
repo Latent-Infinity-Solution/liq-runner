@@ -1,5 +1,6 @@
 """Actual subprocess claim identity, never broker access or financial data."""
 
+import inspect
 import json
 import shutil
 import sys
@@ -29,6 +30,11 @@ def test_claimed_result_preserves_original_identity_and_supervisor_schema(
     assert (result.device, result.inode) == (claim["device"], claim["inode"])
     assert result.outcome.category == "COMPLETED" and result.outcome.returncode == exitcode
     assert json.loads((destination / "supervisor.json").read_bytes()) == asdict(result.outcome)
+    assert set(json.loads((destination / "supervisor.json").read_bytes())) == {
+        "category",
+        "returncode",
+        "elapsed_seconds",
+    }
     with pytest.raises(FileExistsError):
         attempts.run_once_claimed(destination, spec, private=True)
 
@@ -126,3 +132,29 @@ def test_failed_claim_publication_returns_no_original_identity(
     # Then no attempt or supervisor record exists to imply successful launch.
     assert not (destination / "attempt.json").exists()
     assert not (destination / "supervisor.json").exists()
+
+
+def test_exhausted_setup_budget_does_not_acquire_a_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given setup already consuming the entire original execution budget.
+    def refused_acquisition(command: tuple[str, ...], **kwargs: int | Path) -> None:
+        raise AssertionError("Expired execution must not acquire a process")
+
+    monkeypatch.setattr(attempts.subprocess, "Popen", refused_acquisition)
+    monkeypatch.setattr(attempts.time, "monotonic", lambda: 2.0)
+    # When supervision starts with its original monotonic start retained.
+    result = attempts._supervise(tmp_path, attempts.AttemptSpec(("unit-worker",), b"{}", 1), 0)
+    # Then the ordinary timeout outcome is returned without process ownership.
+    assert result.category == "TIMED_OUT" and result.returncode is None
+
+
+def test_cleanup_budget_is_positive_and_keyword_only() -> None:
+    # Given the legacy three-positional-argument constructor.
+    spec = attempts.AttemptSpec((sys.executable,), b"{}", 1)
+    # When choosing an explicit finite cleanup allowance.
+    explicit = attempts.AttemptSpec((sys.executable,), b"{}", 1, cleanup_timeout_seconds=0.5)
+    # Then the default is explicit and a fourth positional value remains invalid.
+    assert spec.cleanup_timeout_seconds == 5.0 and explicit.cleanup_timeout_seconds == 0.5
+    parameter = inspect.signature(attempts.AttemptSpec).parameters["cleanup_timeout_seconds"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY

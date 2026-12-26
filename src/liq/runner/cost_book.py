@@ -188,6 +188,18 @@ INTRADAY_CAMPAIGN_COST_BOOK_V1 = CostBook.from_scenarios(
             hedge_per_side_bps=0.5,
         ),
         _scenario(
+            "participation_ts_base_v1",
+            "single_name_us",
+            "single_name_us_ts_base_v1 economics plus a venue volume-participation rule "
+            "(rate 0.10, lot 1) selected by the participation-lot-scale ruling of 2026-11-21 "
+            "(oracle-agent-ecology-v7-participation-lot-scale-ruling-2026-11-21); "
+            "account scale lives in the run config, not here",
+            round_trip_bps=6.0,
+            hedge_per_side_bps=0.5,
+            participation_rate=0.10,
+            participation_lot=1.0,
+        ),
+        _scenario(
             "single_name_us_ts_stress_v1",
             "single_name_us",
             "US single names via TradeStation stress: 12 bps round trip (2x the conservative base)",
